@@ -42,6 +42,7 @@ INGEST_ENDPOINTS = {
     ("POST", "/api/monitoring/events-batch"),  # [25.11] пачка просмотров и заходов роботов с сайта раз в сутки
     ("POST", "/api/monitoring/knowledge"),   # [20.11] база знаний — пишет founder-agent
     ("POST", "/api/monitoring/digests"),     # [20.11] утренняя сводка founder-agent
+    ("POST", "/api/monitoring/server-metrics"),  # [01.12] снимок параметров сервера Hetzner от скрипта на сервере
 }
 
 
@@ -67,6 +68,7 @@ READ_TOKEN_PREFIXES = (
     "/api/monitoring/knowledge",
     "/api/monitoring/knowledge.md",   # [20.11] вся база одним текстом — ссылка для разработки (?key=)
     "/api/monitoring/digests",
+    "/api/monitoring/server-metrics",  # [01.12] параметры сервера — агент-сводка
 )
 
 

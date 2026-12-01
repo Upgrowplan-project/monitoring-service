@@ -2229,6 +2229,87 @@ async def providers_state(refresh: bool = False, db: Session = Depends(get_db)):
             "providers": rows}
 
 
+# ── [01.12.2026 · владелец «1 A / 2 ок / 3 Healthchecks.io»] параметры сервера Hetzner во вкладке «Здоровье системы» ─────────
+
+@app.post("/api/monitoring/server-metrics")
+async def server_metrics_ingest(request: Request, db: Session = Depends(get_db)):
+    """Снимок от скрипта на сервере (X-Ingest-Token). Сохраняет, проверяет пороги (monitoring/server_metrics.py), шлёт тревогу при
+    смене состояния проверки — так же, как проверки сервисов (AlertManager)."""
+    from monitoring import server_metrics as SM
+    from monitoring.models import ServerMetric, ServerCheckState, SystemAlert
+    from monitoring.alerting import AlertManager
+    try:
+        p = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="body is not JSON")
+    errs = SM.validate(p)
+    if errs:
+        raise HTTPException(status_code=422, detail=errs)
+    try:
+        collected = datetime.fromisoformat(str(p["collected_at"]).replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        raise HTTPException(status_code=422, detail=["collected_at — не дата ISO"])
+    prev = db.query(ServerMetric).filter(ServerMetric.host == p["host"]).order_by(desc(ServerMetric.collected_at)).first()
+    checks = SM.evaluate(p, prev.payload if prev else None)
+    row = ServerMetric(host=p["host"], collected_at=collected, payload=p, checks=checks, overall=SM.overall(checks))
+    db.add(row)
+
+    am, now, to_send = AlertManager(), datetime.utcnow(), []
+    states = {s.name: s for s in db.query(ServerCheckState).filter(ServerCheckState.name.in_(list(checks))).all()}
+    for name, c in checks.items():
+        st = states.get(name)
+        prev_status = st.status if st else None
+        if am.should_send_alert(name, c["status"], prev_status):
+            msg = f"{name}: снова в порядке ({c['message']})" if c["status"] == SM.HEALTHY else f"{name}: {c['message']}"
+            alert = SystemAlert(severity=am.get_alert_severity(c["status"]), service_name=name, message=msg, created_at=now)
+            db.add(alert)
+            to_send.append(alert)
+        if st is None:
+            db.add(ServerCheckState(name=name, status=c["status"], message=c["message"], changed_at=now, updated_at=now))
+        else:
+            if st.status != c["status"]:
+                st.changed_at = now
+            st.status, st.message, st.updated_at = c["status"], c["message"], now
+    db.commit()
+    for alert in to_send:
+        try:
+            await am.send_alert(alert)
+        except Exception as e:
+            logger.error(f"[SERVER-METRICS] alert send failed: {e}")
+    return {"stored": row.id, "overall": row.overall, "alerts": len(to_send),
+            "checks": {k: v["status"] for k, v in checks.items()}}
+
+
+@app.get("/api/monitoring/server-metrics/latest")
+async def server_metrics_latest(host: Optional[str] = None, db: Session = Depends(get_db)):
+    """Последний снимок + проверки + возраст (stale — дольше 15 мин нет данных: скрипт или сервер не работают)."""
+    from monitoring import server_metrics as SM
+    from monitoring.models import ServerMetric
+    q = db.query(ServerMetric)
+    if host:
+        q = q.filter(ServerMetric.host == host)
+    row = q.order_by(desc(ServerMetric.collected_at)).first()
+    if not row:
+        return {"available": False}
+    age = (datetime.utcnow() - row.collected_at).total_seconds()
+    return {"available": True, "host": row.host, "collected_at": row.collected_at.isoformat() + "Z", "age_seconds": int(age),
+            "stale": age > SM.STALE_SECONDS, "overall": row.overall, "checks": row.checks, "payload": row.payload}
+
+
+@app.get("/api/monitoring/server-metrics/history")
+async def server_metrics_history(hours: int = 24, host: Optional[str] = None, db: Session = Depends(get_db)):
+    """Сжатые точки для графиков (по умолчанию 24 ч, не больше 14 суток)."""
+    from monitoring import server_metrics as SM
+    from monitoring.models import ServerMetric
+    hours = max(1, min(int(hours), 14 * 24))
+    q = db.query(ServerMetric.collected_at, ServerMetric.payload).filter(
+        ServerMetric.collected_at >= datetime.utcnow() - timedelta(hours=hours))
+    if host:
+        q = q.filter(ServerMetric.host == host)
+    rows = q.order_by(ServerMetric.collected_at).all()
+    return {"hours": hours, "points": [SM.history_point(t.isoformat() + "Z", p) for t, p in rows]}
+
+
 class KnowledgeIn(BaseModel):
     entries: List[dict]
 

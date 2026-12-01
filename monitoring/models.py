@@ -413,3 +413,27 @@ class EmailAttachment(Base):
 
     def __repr__(self):
         return f"<EmailAttachment(email_id={self.email_id}, filename={self.filename})>"
+
+
+class ServerMetric(Base):
+    """[01.12.2026] Снимок параметров сервера Hetzner от скрипта на сервере (раз в 5 мин; хранится 14 дней)."""
+    __tablename__ = "server_metrics"
+
+    id = Column(Integer, primary_key=True, index=True)
+    host = Column(String(100), nullable=False, index=True)
+    collected_at = Column(DateTime, nullable=False, index=True)        # время на сервере (UTC)
+    received_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    payload = Column(JSON, nullable=False)
+    checks = Column(JSON, nullable=True)                               # {проверка: {status, message}}
+    overall = Column(String(20), nullable=True)
+
+
+class ServerCheckState(Base):
+    """[01.12.2026] Последнее состояние каждой проверки сервера — для тревог «только при смене» (не в service_health)."""
+    __tablename__ = "server_check_state"
+
+    name = Column(String(200), primary_key=True)
+    status = Column(String(20), nullable=False)
+    message = Column(Text, nullable=True)
+    changed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)

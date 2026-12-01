@@ -273,6 +273,14 @@ def cleanup_old_data_task():
                 UserActivity.timestamp < cutoff_date
             ).delete()
             
+            # [01.12.2026] снимки сервера — 14 дней (≈ 4 000 точек при шаге 5 мин)
+            from .models import ServerMetric
+            deleted_server = db.query(ServerMetric).filter(
+                ServerMetric.collected_at < datetime.utcnow() - timedelta(days=14)
+            ).delete()
+            if deleted_server:
+                logger.info(f"Cleanup: {deleted_server} server metric snapshots older than 14 days deleted")
+
             # Удаляем resolved алерты старше 7 дней
             alert_cutoff = datetime.utcnow() - timedelta(days=7)
             deleted_alerts = db.query(SystemAlert).filter(
