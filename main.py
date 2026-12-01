@@ -1639,6 +1639,27 @@ async def ingest_events_batch(payload: dict, db: Session = Depends(get_db)):
     return {"ok": True, "pageviews": saved_pv, "bot_crawls": saved_bot, "skipped": skipped}
 
 
+# Keep the existing all-route totals for product diagnostics, and expose a
+# separate public-marketing view for acquisition reporting. This excludes
+# account/auth/admin/beta routes and the interactive MRS workbench without
+# dropping any events or changing the beta user journey.
+MARKETING_EXCLUDED_PREFIXES = (
+    "/account", "/ru/account", "/auth", "/ru/auth",
+    "/monitoring", "/ru/monitoring", "/api", "/ru/api", "/beta", "/ru/beta",
+    "/fin-model", "/ru/fin-model", "/solutions/marketresearch",
+    "/ru/solutions/marketresearch",
+)
+
+
+def _marketing_only(query):
+    normalized_path = func.lower(WebEvent.path)
+    excluded_path = or_(*[
+        or_(normalized_path == prefix, normalized_path.like(prefix + "/%"))
+        for prefix in MARKETING_EXCLUDED_PREFIXES
+    ])
+    return query.filter(WebEvent.path.isnot(None), not_(excluded_path))
+
+
 @app.get("/api/monitoring/analytics")
 async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
     """Агрегаты посещаемости сайта за период + воронка по существующим данным."""
@@ -1648,23 +1669,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
         WebEvent.created_at >= cutoff,
         WebEvent.event_type == "pageview",
     )
-
-    # Keep the existing all-route totals for product diagnostics, and expose a
-    # separate public-marketing view for acquisition reporting. This excludes
-    # account/auth/admin/beta routes and the interactive MRS workbench without
-    # dropping any events or changing the beta user journey.
-    marketing_excluded_prefixes = (
-        "/account", "/ru/account", "/auth", "/ru/auth",
-        "/monitoring", "/ru/monitoring", "/api", "/ru/api", "/beta", "/ru/beta",
-        "/fin-model", "/ru/fin-model", "/solutions/marketresearch",
-        "/ru/solutions/marketresearch",
-    )
-    normalized_path = func.lower(WebEvent.path)
-    excluded_path = or_(*[
-        or_(normalized_path == prefix, normalized_path.like(prefix + "/%"))
-        for prefix in marketing_excluded_prefixes
-    ])
-    marketing_base = base.filter(WebEvent.path.isnot(None), not_(excluded_path))
+    marketing_base = _marketing_only(base)
 
     pageviews = base.count()
     unique_visitors = (
@@ -1809,6 +1814,53 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
             "researches": int(researches),
             "ratings": int(ratings),
         },
+    }
+
+
+@app.get("/api/monitoring/analytics/pages")
+async def get_analytics_pages(days: int = 30, scope: str = "marketing", section: str = "",
+                              db: Session = Depends(get_db)):
+    """[01.12 · INFO.md п.21] Все страницы за период, без обрезки до 10: просмотры, уникальные посетители, последний просмотр.
+    scope=marketing — публичные страницы (как marketing.top_pages), all — все. section=blog — только /blog/… и /ru/blog/….
+    page — путь без «/ru», чтобы сложить EN и RU одной статьи."""
+    days = max(1, min(days, 365))
+    if scope not in ("marketing", "all"):
+        raise HTTPException(status_code=400, detail="scope: marketing | all")
+    section = section.strip("/").lower()
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    base = db.query(WebEvent).filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+    if scope == "marketing":
+        base = _marketing_only(base)
+    rows = base.with_entities(WebEvent.path, WebEvent.visitor_id, WebEvent.created_at).filter(WebEvent.path.isnot(None)).all()
+
+    pages = {}
+    for raw_path, visitor_id, created_at in rows:
+        path = sanitize_analytics_path(raw_path)
+        if not path:
+            continue
+        lang = "ru" if path == "/ru" or path.startswith("/ru/") else "en"
+        page = (path[3:] or "/") if lang == "ru" else path
+        if section and not (page.lower() == "/" + section or page.lower().startswith("/" + section + "/")):
+            continue
+        p = pages.setdefault(path, {"path": path, "page": page, "lang": lang, "views": 0, "visitors": set(), "last_view": None})
+        p["views"] += 1
+        if visitor_id:
+            p["visitors"].add(visitor_id)
+        if created_at and (p["last_view"] is None or created_at > p["last_view"]):
+            p["last_view"] = created_at
+
+    items = [
+        {**p, "visitors": len(p["visitors"]), "last_view": p["last_view"].isoformat() if p["last_view"] else None}
+        for p in pages.values()
+    ]
+    items.sort(key=lambda p: (-p["views"], p["path"]))
+    return {
+        "period_days": days,
+        "scope": scope,
+        "section": section or None,
+        "pages_count": len(items),
+        "pageviews": sum(p["views"] for p in items),
+        "pages": items,
     }
 
 
