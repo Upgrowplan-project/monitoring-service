@@ -1769,6 +1769,44 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
 
     sources = _top_non_ai(WebEvent.utm_source, is_utm=True)
 
+    # [03.12 · владелец: «предложения по публикациям в LinkedIn», метки на каждый пост] Визиты по паре
+    # источник + кампания (utm_campaign = номер поста): top_sources видит только «linkedin» целиком.
+    campaign_rows = (
+        base.with_entities(
+            WebEvent.utm_source, WebEvent.utm_campaign,
+            func.count(WebEvent.id), func.count(func.distinct(WebEvent.visitor_id)),
+            func.count(func.distinct(WebEvent.session_id)),
+            func.min(WebEvent.created_at), func.max(WebEvent.created_at),
+        )
+        .filter(WebEvent.utm_campaign.isnot(None))
+        .group_by(WebEvent.utm_source, WebEvent.utm_campaign)
+        .order_by(func.count(WebEvent.id).desc())
+        .limit(50)
+        .all()
+    )
+    campaign_pages = {}
+    for src, camp, raw_path, n in (
+        base.with_entities(WebEvent.utm_source, WebEvent.utm_campaign, WebEvent.path, func.count(WebEvent.id))
+        .filter(WebEvent.utm_campaign.isnot(None))
+        .group_by(WebEvent.utm_source, WebEvent.utm_campaign, WebEvent.path)
+        .all()
+    ):
+        safe = sanitize_analytics_path(raw_path)
+        if safe:
+            pages = campaign_pages.setdefault((src, camp), {})
+            pages[safe] = pages.get(safe, 0) + int(n)
+    campaigns = [
+        {
+            "source": src, "campaign": camp, "pageviews": int(views), "visitors": int(visitors),
+            "sessions": int(sess), "first_seen": first.isoformat() if first else None,
+            "last_seen": last.isoformat() if last else None,
+            "pages": [{"path": p, "views": v} for p, v in
+                      sorted(campaign_pages.get((src, camp), {}).items(), key=lambda kv: kv[1], reverse=True)[:5]],
+        }
+        for src, camp, views, visitors, sess, first, last in campaign_rows
+        if not classify_ai_source(src, None)
+    ]
+
     # Воронка: визиты → запущенные ресёрчи → оценки (по тем же датам)
     researches = (
         db.query(func.count(ResearchReport.id))
@@ -1791,6 +1829,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
         "timeseries": timeseries,
         "top_pages": _top_safe_url(base, WebEvent.path, path_only=True),
         "top_sources": sources,
+        "campaigns": campaigns,
         "top_referrers": [
             item for item in _top_safe_url(base, WebEvent.referrer)
             if not classify_ai_source(None, item["key"])
