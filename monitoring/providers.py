@@ -12,7 +12,8 @@
   unavailable      — страница остатка временно не отвечает (5xx / 429) и после повтора через RETRY_PAUSE_S — без тревоги;
   unavailable_long — то же вторую проверку подряд — одно предупреждение (warning), без повторов; отказ ключа / оплаты — down.
 Расход на прогон — из справочника providers_catalog.json (одно место), не из этого кода.
-Запросы остатка у Tavily, SerpApi, DataForSEO, Apify бесплатны (живой образец ответов снят 20.11)."""
+Запросы остатка у Tavily, SerpApi, Apify бесплатны (живой образец ответов снят 20.11). DataForSEO не опрашивается с 16.12
+(владелец: «в мониторинге уберём проверки» — запасной поиск, пробный баланс израсходован; справочник: check=none)."""
 from __future__ import annotations
 
 import json
@@ -81,15 +82,6 @@ def parse_serpapi(j: Dict[str, Any]) -> Dict[str, Any]:
             "detail": {"plan": j.get("plan_name"), "rate_limit_per_hour": j.get("account_rate_limit_per_hour")}}
 
 
-def parse_dataforseo(j: Dict[str, Any]) -> Dict[str, Any]:
-    if j.get("status_code") != 20000:
-        raise ValueError(f"status_code {j.get('status_code')}: {j.get('status_message')}")
-    money = (((j.get("tasks") or [{}])[0].get("result") or [{}])[0] or {}).get("money") or {}
-    if money.get("balance") is None:
-        raise ValueError("нет money.balance")
-    return {"remaining": round(float(money["balance"]), 4), "limit": None, "used": None, "detail": {"total_paid": money.get("total")}}
-
-
 def parse_apify(j: Dict[str, Any]) -> Dict[str, Any]:
     d = j.get("data") or {}
     used = float((d.get("current") or {}).get("monthlyUsageUsd") or 0)
@@ -105,17 +97,14 @@ def _requests(config) -> Dict[str, Optional[Tuple[str, str, Dict[str, Any]]]]:
     """Запрос остатка для каждого поставщика с check=api; None — нет ключа."""
     tav, serp, apify = _env("TAVILY_API_KEY", config), _env("SERP_API_KEY", config), \
         _env("APIFY_API_TOKEN", config) or _env("APIFY_API_KEY", config)
-    dfs_login, dfs_pass = _env("DATAFORSEO_LOGIN", config), _env("DATAFORSEO_PASSWORD", config)
     return {
         "tavily": ("GET", "https://api.tavily.com/usage", {"headers": {"Authorization": f"Bearer {tav}"}}) if tav else None,
         "serpapi": ("GET", "https://serpapi.com/account.json", {"params": {"api_key": serp}}) if serp else None,
-        "dataforseo": ("GET", "https://api.dataforseo.com/v3/appendix/user_data", {"auth": (dfs_login, dfs_pass)})
-        if dfs_login and dfs_pass else None,
         "apify": ("GET", "https://api.apify.com/v2/users/me/limits", {"params": {"token": apify}}) if apify else None,
     }
 
 
-PARSERS = {"tavily": parse_tavily, "serpapi": parse_serpapi, "dataforseo": parse_dataforseo, "apify": parse_apify}
+PARSERS = {"tavily": parse_tavily, "serpapi": parse_serpapi, "apify": parse_apify}
 
 
 def _http_fetch(method: str, url: str, kwargs: Dict[str, Any]) -> Tuple[Optional[int], Any]:

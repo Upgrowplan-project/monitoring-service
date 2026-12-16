@@ -47,7 +47,7 @@ def fake(answers):
     return fetch
 
 
-OK_ANSWERS = {"tavily": (200, TAVILY), "serpapi": (200, SERPAPI), "dataforseo": (200, DFS), "apify": (200, APIFY)}
+OK_ANSWERS = {"tavily": (200, TAVILY), "serpapi": (200, SERPAPI), "apify": (200, APIFY)}   # DataForSEO не опрашивается с 16.12
 
 
 def test_classify_rule():
@@ -63,7 +63,6 @@ def test_parsers_on_live_samples():
     t = P.parse_tavily(TAVILY)
     assert t["remaining"] == 1045 and t["detail"]["free_left"] == 45 and t["detail"]["paygo_left"] == 1000
     assert P.parse_serpapi(SERPAPI)["remaining"] == 229
-    assert P.parse_dataforseo(DFS)["remaining"] == 0.072
     a = P.parse_apify(APIFY)
     assert a["remaining"] == 4.9996 and a["resets_at"].startswith("2026-12-17")
 
@@ -72,15 +71,14 @@ def test_check_all_statuses_and_failures():
     res = {r["provider"]: r for r in P.check_all(Cfg, fetch=fake(OK_ANSWERS))}
     assert res["tavily"]["status"] == "ok" and res["tavily"]["runs_left"] == 20.1
     assert res["serpapi"]["status"] == "ok"
-    assert res["dataforseo"]["status"] == "low"                  # $0.072 < $1
+    # [16.12 · владелец «в мониторинге уберём проверки»] запасной поиск: не опрашивается (fake упал бы на незнакомом адресе), без тревог
+    assert res["dataforseo"]["status"] == "unknown" and "кабинете" in res["dataforseo"]["error"]
     assert res["apify"]["status"] == "ok"
     assert res["google_cse"]["status"] == "unknown" and "журнал" in res["google_cse"]["error"]
-    bad = dict(OK_ANSWERS, serpapi=(401, {"error": "Invalid API key"}), apify=TimeoutError("read timeout"),
-               dataforseo=(200, {"status_code": 40100, "status_message": "Unauthorized"}))
+    bad = dict(OK_ANSWERS, serpapi=(401, {"error": "Invalid API key"}), apify=TimeoutError("read timeout"))
     res = {r["provider"]: r for r in P.check_all(Cfg, fetch=fake(bad))}
     assert res["serpapi"]["status"] == "down" and "401" in res["serpapi"]["error"]
     assert res["apify"]["status"] == "down" and "TimeoutError" in res["apify"]["error"]
-    assert res["dataforseo"]["status"] == "down" and "40100" in res["dataforseo"]["error"]
 
     class NoKeys:
         pass
@@ -108,7 +106,7 @@ def test_task_stores_and_alerts_only_on_change(monkeypatch):
     monkeypatch.setattr(AlertManager, "send_alert", capture)
     monkeypatch.setattr(tasks, "get_config", lambda: Cfg)
     r1 = tasks.providers_check_task(fetch=fake(OK_ANSWERS))
-    assert r1["providers"]["dataforseo"] == "low" and r1["alerts"] == 1 and "DataForSEO" in sent[0] and "Пополнить" in sent[0]
+    assert r1["providers"]["dataforseo"] == "unknown" and r1["alerts"] == 0 and not sent   # все в порядке; DataForSEO не опрашивается
     r2 = tasks.providers_check_task(fetch=fake(OK_ANSWERS))
     assert r2["alerts"] == 0                                    # то же состояние — без повторной тревоги
     tav_low = {"account": dict(TAVILY["account"], paygo_usage=900)}   # осталось 145 → 2.8 прогона
@@ -118,7 +116,7 @@ def test_task_stores_and_alerts_only_on_change(monkeypatch):
     assert r4["alerts"] == 1 and "снова в порядке" in sent[-1]
     db = SessionLocal()
     assert db.query(ProviderCheck).filter(ProviderCheck.provider == "tavily").count() == 4
-    assert db.query(SystemAlert).filter(SystemAlert.service_name.like("Provider %")).count() == 3
+    assert db.query(SystemAlert).filter(SystemAlert.service_name.like("Provider %")).count() == 2   # Tavily мало + снова в порядке
     db.close()
 
 
