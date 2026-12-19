@@ -407,6 +407,48 @@ async def visibility_scan_now():
     return {"status": "ok", "result": result}
 
 
+_INDEX_STATUS_CACHE: dict = {}  # url → (время, ответ); память процесса, после перезапуска спрашиваем заново
+INDEX_STATUS_MAX_URLS = 100
+
+
+@app.get("/api/monitoring/visibility/index-status")
+async def visibility_index_status(urls: str, cache_hours: float = 12):
+    """[19.12.2026 · владелец «Г»] В индексе ли Google каждая страница: URL Inspection API Search Console.
+    urls — адреса через запятую (до 100 за раз, только этот сайт). Ответ Google хранится cache_hours (лимит Google —
+    2000 адресов в сутки). Отказ по адресу виден строкой error, а не «в индексе»."""
+    from monitoring.visibility import gsc_client
+
+    cfg = get_config()
+    site = getattr(cfg, "VISIBILITY_SITE_URL", None) or "https://www.upgrowplan.com/"
+    host = site.split("//", 1)[-1].split("/", 1)[0]
+    asked = [u.strip() for u in urls.split(",") if u.strip()]
+    if len(asked) > INDEX_STATUS_MAX_URLS:
+        raise HTTPException(status_code=400, detail=f"не больше {INDEX_STATUS_MAX_URLS} адресов за раз")
+    foreign = [u for u in asked if u.split("//", 1)[-1].split("/", 1)[0] != host]
+    if foreign:
+        raise HTTPException(status_code=400, detail=f"чужие адреса: {foreign[:3]}")
+    now = datetime.utcnow()
+    fresh = {u: _INDEX_STATUS_CACHE[u][1] for u in asked
+             if u in _INDEX_STATUS_CACHE and now - _INDEX_STATUS_CACHE[u][0] < timedelta(hours=cache_hours)}
+    todo = [u for u in asked if u not in fresh]
+    if todo:
+        loop = asyncio.get_running_loop()
+        token = await loop.run_in_executor(None, gsc_client.access_token, cfg)
+        rows = await loop.run_in_executor(None, gsc_client.inspect_urls, todo, site, token)
+        for r in rows:
+            if not r.get("error"):  # ошибку не кэшируем — следующий запрос спросит заново
+                _INDEX_STATUS_CACHE[r["url"]] = (now, r)
+            fresh[r["url"]] = r
+    items = [fresh[u] for u in asked]
+    by = {}
+    for r in items:
+        key = r.get("coverage") or ("ошибка" if r.get("error") else "нет данных")
+        by[key] = by.get(key, 0) + 1
+    return {"site": site, "checked_at": now.isoformat(timespec="seconds"), "asked": len(asked),
+            "from_cache": len(asked) - len(todo), "indexed": sum(1 for r in items if r.get("verdict") == "PASS"),
+            "errors": sum(1 for r in items if r.get("error")), "by_coverage": by, "items": items}
+
+
 @app.get("/api/monitoring/geo")
 async def geo_results(limit: int = 300, db: Session = Depends(get_db)):
     """GEO Visibility: последние результаты проверки упоминаний бренда в нейросетях."""

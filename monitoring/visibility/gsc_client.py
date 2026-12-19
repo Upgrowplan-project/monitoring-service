@@ -165,3 +165,66 @@ def fetch_sa(site_url, sa: Optional[dict], days: int = 30, row_limit: int = 200)
         return {}
     token = _access_token_sa(sa)
     return _collect(token, site_url, days, row_limit) if token else {}
+
+
+# ── проверка адреса: в индексе ли страница (19.12.2026 · владелец «Г. точная проверка индекса») ──────────────────
+# URL Inspection API: только чтение (scope webmasters.readonly — тот же, что у отчётов), лимит Google 2000 адресов
+# в сутки и 600 в минуту на ресурс. Отказ по адресу — запись с кодом и текстом, а не «в индексе» (не прячем сбой).
+INSPECT_URL = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
+
+
+def access_token(cfg) -> Optional[str]:
+    """Токен по той же схеме, что и скан: сервис-аккаунт, иначе refresh-token. None — не настроено/отказ."""
+    sa = load_service_account(getattr(cfg, "GSC_SERVICE_ACCOUNT_JSON", None), getattr(cfg, "GSC_SERVICE_ACCOUNT_FILE", None))
+    if sa:
+        return _access_token_sa(sa)
+    cid, sec, ref = (getattr(cfg, k, None) for k in ("GSC_CLIENT_ID", "GSC_CLIENT_SECRET", "GSC_REFRESH_TOKEN"))
+    return _access_token_refresh(cid, sec, ref) if (cid and sec and ref) else None
+
+
+def _inspection_row(url: str, body: dict) -> dict:
+    r = ((body or {}).get("inspectionResult") or {}).get("indexStatusResult") or {}
+    return {
+        "url": url,
+        "verdict": r.get("verdict"),                  # PASS = в индексе; NEUTRAL / FAIL — нет
+        "coverage": r.get("coverageState"),           # «Submitted and indexed», «Crawled - currently not indexed», …
+        "indexing": r.get("indexingState"),
+        "robots": r.get("robotsTxtState"),
+        "fetch": r.get("pageFetchState"),
+        "last_crawl": r.get("lastCrawlTime"),
+        "google_canonical": r.get("googleCanonical"),
+        "user_canonical": r.get("userCanonical"),
+        "error": None if r else "в ответе нет indexStatusResult",
+    }
+
+
+def inspect_urls(urls: list[str], site_url: str, token: Optional[str], post=None, workers: int = 4) -> list[dict]:
+    """По каждому адресу — ответ Google или запись с ошибкой. Наружу не бросает."""
+    if not token:
+        return [{"url": u, "verdict": None, "error": "нет доступа к Search Console (ключи не заданы или отказ токена)"}
+                for u in urls]
+
+    def default_post(u: str) -> tuple[int, dict, str]:
+        r = httpx.post(INSPECT_URL, json={"inspectionUrl": u, "siteUrl": site_url, "languageCode": "en-US"},
+                       headers={"Authorization": f"Bearer {token}"}, timeout=60)
+        try:
+            body = r.json()
+        except Exception:  # noqa: BLE001
+            body = {}
+        return r.status_code, body, r.text[:200]
+
+    post = post or default_post
+
+    def one(u: str) -> dict:
+        try:
+            code, body, text = post(u)
+        except Exception as e:  # noqa: BLE001
+            return {"url": u, "verdict": None, "error": f"сеть: {e!r}"[:200]}
+        if code != 200:
+            msg = ((body or {}).get("error") or {}).get("message") or text
+            return {"url": u, "verdict": None, "error": f"HTTP {code}: {msg}"[:200]}
+        return _inspection_row(u, body)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        return list(ex.map(one, urls))
