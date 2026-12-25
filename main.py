@@ -2,7 +2,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, HTTPExcept
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from sqlalchemy import desc, func, not_, or_, text
+from sqlalchemy import and_, desc, func, not_, or_, text
 from datetime import datetime, timedelta
 from typing import List, Optional
 import asyncio
@@ -1693,6 +1693,27 @@ MARKETING_EXCLUDED_PREFIXES = (
 )
 
 
+# [25.12.2026 · владелец «старые записи не считать» (INFO.md TODO п.22)] Наши собственные проверки сайта — не посетители.
+# Замер 25.12 (web_events): браузер без окна (HeadlessChrome) — 955 просмотров с 26.10, на неделе с 21.12 — 543 из 657;
+# сайт, запущенный на ноутбуке, писал в боевую очередь без страны (нет x-vercel-ip-country): с первой записи со страной
+# (25.11 19:46 UTC) все записи без страны — с одного адреса, в т.ч. браузер VS Code. С 25.12 08:38 UTC сайт такие визиты
+# не записывает (сайт 544fc8a), поэтому окно «без страны» закрыто этой датой: дальше запись без страны — посетитель.
+# Данные не удаляются — только не считаются.
+OWN_CHECK_NO_COUNTRY_FROM = datetime(2026, 11, 25, 19, 46)
+OWN_CHECK_NO_COUNTRY_TO = datetime(2026, 12, 25, 8, 45)
+
+
+def _counted_pageview():
+    """Условие «просмотр живого посетителя»: pageview и не наша проверка (браузер без окна; ноутбук в окне выше)."""
+    own_check = or_(
+        func.coalesce(WebEvent.user_agent, "").ilike("%headless%"),
+        and_(WebEvent.country.is_(None),
+             WebEvent.created_at >= OWN_CHECK_NO_COUNTRY_FROM,
+             WebEvent.created_at < OWN_CHECK_NO_COUNTRY_TO),
+    )
+    return and_(WebEvent.event_type == "pageview", not_(own_check))
+
+
 def _marketing_only(query):
     normalized_path = func.lower(WebEvent.path)
     excluded_path = or_(*[
@@ -1709,19 +1730,19 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
     cutoff = datetime.utcnow() - timedelta(days=days)
     base = db.query(WebEvent).filter(
         WebEvent.created_at >= cutoff,
-        WebEvent.event_type == "pageview",
+        _counted_pageview(),
     )
     marketing_base = _marketing_only(base)
 
     pageviews = base.count()
     unique_visitors = (
         db.query(func.count(func.distinct(WebEvent.visitor_id)))
-        .filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
         .scalar()
     ) or 0
     sessions = (
         db.query(func.count(func.distinct(WebEvent.session_id)))
-        .filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
         .scalar()
     ) or 0
 
@@ -1779,7 +1800,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
             func.count(WebEvent.id).label("views"),
             func.count(func.distinct(WebEvent.visitor_id)).label("visitors"),
         )
-        .filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
         .group_by(func.date(WebEvent.created_at))
         .order_by(func.date(WebEvent.created_at))
         .all()
@@ -1794,7 +1815,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
         db.query(WebEvent.utm_source, WebEvent.referrer)
         .filter(
             WebEvent.created_at >= cutoff,
-            WebEvent.event_type == "pageview",
+            _counted_pageview(),
             (WebEvent.utm_source.isnot(None)) | (WebEvent.referrer.isnot(None)),
         )
         .all()
@@ -1909,7 +1930,7 @@ async def get_analytics_pages(days: int = 30, scope: str = "marketing", section:
         raise HTTPException(status_code=400, detail="scope: marketing | all")
     section = section.strip("/").lower()
     cutoff = datetime.utcnow() - timedelta(days=days)
-    base = db.query(WebEvent).filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+    base = db.query(WebEvent).filter(WebEvent.created_at >= cutoff, _counted_pageview())
     if scope == "marketing":
         base = _marketing_only(base)
     rows = base.with_entities(WebEvent.path, WebEvent.visitor_id, WebEvent.created_at).filter(WebEvent.path.isnot(None)).all()
@@ -2328,7 +2349,7 @@ async def get_ai_referrals(days: int = 30, db: Session = Depends(get_db)):
     )
     rows = (
         db.query(*cols)
-        .filter(WebEvent.created_at >= cutoff, WebEvent.event_type == "pageview")
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
         .order_by(WebEvent.created_at.asc())
         .limit(50000)
         .all()
