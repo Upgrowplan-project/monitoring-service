@@ -121,6 +121,21 @@ def test_health_check_due_by_journal():
     assert tasks.health_check_due(now - timedelta(hours=25), now, day) is True
 
 
+def test_health_check_due_tolerates_the_seconds_of_the_check_itself():
+    """[26.12] Scheduler wakes `interval` after the START of the last check; the journal holds its END (1–2 s later):
+    at 900 s the check ran every 30 min, not 15 (22 checks in 10.5 h). Due when less than a minute is left — but a
+    check that ran 10 minutes ago is still not due, and a daily interval stays daily."""
+    now = datetime(2026, 12, 26, 12, 0)
+    q = 900
+    assert tasks.health_check_due(now - timedelta(seconds=898), now, q) is True    # woke 2 s «early»: the old rule said no
+    assert tasks.health_check_due(now - timedelta(seconds=900), now, q) is True
+    assert tasks.health_check_due(now - timedelta(seconds=600), now, q) is False   # 10 min ago — not yet
+    assert tasks.health_check_due(now - timedelta(seconds=830), now, q) is False   # more than a minute left
+    assert tasks.health_check_due(now - timedelta(seconds=50), now, 60) is False   # slack ≤ 10% of a short interval (6 s)
+    assert tasks.health_check_due(now - timedelta(hours=23, minutes=59), now, 86400) is True
+    assert tasks.health_check_due(now - timedelta(hours=23), now, 86400) is False
+
+
 def test_scheduler_ticks_at_most_hourly():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[1] / "monitoring" / "scheduler.py").read_text(encoding="utf-8")

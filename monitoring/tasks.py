@@ -30,15 +30,21 @@ celery_app.conf.update(
 
 
 HEALTH_CHECK_INTERVAL_SECONDS = float(os.getenv("HEALTH_CHECK_INTERVAL_SECONDS", "300"))
+HEALTH_DUE_SLACK_SECONDS = 60.0  # see health_check_due
 
 
 def health_check_due(last_checked, now=None, interval: float = None) -> bool:
     """[28.11 · владелец «2 да»] Чистая функция (гейт): пора ли проверять сервисы. Раньше проверка шла через 5 с после
     КАЖДОГО старта мониторинга (интервал 86400 считался от старта, а Eco стартует много раз в сутки) — и будила соседей.
     Теперь — по журналу ServiceHealth: последняя проверка старше интервала (или её нет)."""
+    # [26.12.2026 · владелец «перенеси проверку сайта на мониторинг»] Допуск: планировщик будит раз в `interval` от НАЧАЛА
+    # прошлой проверки, а журнал хранит время записи результата (на 1–2 с позже) → при пробуждении прошло чуть меньше
+    # интервала, проверка пропускалась и шла раз в 2 интервала (замер 25–26.12 при 900 с: 22 проверки за 10.5 ч ≈ раз в
+    # 30 мин). Проверка считается пора, если до срока меньше HEALTH_DUE_SLACK_SECONDS (но не больше 10% интервала).
     now = now or datetime.utcnow()
     interval = HEALTH_CHECK_INTERVAL_SECONDS if interval is None else interval
-    return last_checked is None or (now - last_checked).total_seconds() >= interval
+    slack = min(HEALTH_DUE_SLACK_SECONDS, interval * 0.1)
+    return last_checked is None or (now - last_checked).total_seconds() >= interval - slack
 
 
 @celery_app.task(name='monitoring.check_all_services')
