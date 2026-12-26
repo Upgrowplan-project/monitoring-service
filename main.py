@@ -1703,15 +1703,68 @@ OWN_CHECK_NO_COUNTRY_FROM = datetime(2026, 11, 25, 19, 46)
 OWN_CHECK_NO_COUNTRY_TO = datetime(2026, 12, 25, 8, 45)
 
 
-def _counted_pageview():
-    """Условие «просмотр живого посетителя»: pageview и не наша проверка (браузер без окна; ноутбук в окне выше)."""
+# [26.12.2026 · владелец «роботов надо учитывать отдельно»] Сборщик под видом людей: 14.12 16–18 UTC — 97 «посетителей»,
+# у всех часовой пояс America/Los_Angeles и en-US, 86 разных адресов, 4 подписи браузера, каждый открыл ОДНУ страницу и все
+# страницы разные, ни одного перехода. Признак «робота» снят с записей с ноября до кода: в одном часе и одном часовом поясе
+# ≥ 8 посетителей с одним просмотром за всё время, без перехода и метки, и почти все открыли разные страницы. Так —
+# 14.12 (40 и 57) и 16.07 (22); остальные часы — не больше 6. Толпа людей с поста приходит на ОДНУ страницу — не попадает.
+# Без часового пояса — не робот (пояс сообщает страница, исполнившая код). Данные не удаляются: такие визиты не
+# считаются посетителями и показываются отдельным числом (disguised_robots в /analytics).
+ROBOT_BURST_MIN_VISITORS = 8
+ROBOT_BURST_MIN_PAGE_SHARE = 0.8
+
+
+def _disguised_robot_bursts(db: Session) -> list[dict]:
+    """Наплывы сборщика под видом людей (правило выше), с идентификаторами посетителей. Кэш на сессию запроса."""
+    if "robot_bursts" in db.info:
+        return db.info["robot_bursts"]
+    singles = (db.query(WebEvent.visitor_id)
+               .filter(WebEvent.event_type == "pageview", WebEvent.visitor_id.isnot(None))
+               .group_by(WebEvent.visitor_id).having(func.count(WebEvent.id) == 1))
+    rows = (db.query(WebEvent.visitor_id, WebEvent.created_at, WebEvent.timezone, WebEvent.path)
+            .filter(WebEvent.event_type == "pageview", WebEvent.visitor_id.in_(singles),
+                    WebEvent.timezone.isnot(None), WebEvent.timezone != "",
+                    WebEvent.referrer.is_(None) | (WebEvent.referrer == ""),
+                    WebEvent.utm_source.is_(None) | (WebEvent.utm_source == ""),
+                    not_(func.coalesce(WebEvent.user_agent, "").ilike("%headless%")))
+            .all())
+    groups: dict = {}
+    for vid, at, tz, path in rows:
+        groups.setdefault((at.replace(minute=0, second=0, microsecond=0), tz), []).append((vid, path))
+    bursts = []
+    for (hour, tz), items in sorted(groups.items()):
+        pages = len({p for _, p in items})
+        if len(items) >= ROBOT_BURST_MIN_VISITORS and pages >= ROBOT_BURST_MIN_PAGE_SHARE * len(items):
+            bursts.append({"hour": hour, "timezone": tz, "visitors": len(items), "pages": pages,
+                           "visitor_ids": [v for v, _ in items]})
+    db.info["robot_bursts"] = bursts
+    return bursts
+
+
+def _robot_summary(db: Session, cutoff: datetime) -> dict:
+    """Сборщик под видом людей за период: всего и по наплывам (каждый такой «посетитель» — один просмотр)."""
+    bursts = [b for b in _disguised_robot_bursts(db) if b["hour"] >= cutoff.replace(minute=0, second=0, microsecond=0)]
+    return {"pageviews": sum(b["visitors"] for b in bursts), "bursts": [
+        {"hour": b["hour"].isoformat(), "timezone": b["timezone"], "visitors": b["visitors"], "pages": b["pages"]}
+        for b in bursts],
+        "rule": f"≥ {ROBOT_BURST_MIN_VISITORS} посетителей с одним просмотром за час в одном часовом поясе, без перехода, "
+                f"≥ {int(ROBOT_BURST_MIN_PAGE_SHARE * 100)}% — разные страницы"}
+
+
+def _counted_pageview(db: Session | None = None):
+    """Условие «просмотр живого посетителя»: pageview и не наша проверка (браузер без окна; ноутбук в окне выше);
+    с db — и не сборщик под видом людей (_disguised_robot_bursts). Без visitor_id запись остаётся посетителем."""
     own_check = or_(
         func.coalesce(WebEvent.user_agent, "").ilike("%headless%"),
         and_(WebEvent.country.is_(None),
              WebEvent.created_at >= OWN_CHECK_NO_COUNTRY_FROM,
              WebEvent.created_at < OWN_CHECK_NO_COUNTRY_TO),
     )
-    return and_(WebEvent.event_type == "pageview", not_(own_check))
+    cond = and_(WebEvent.event_type == "pageview", not_(own_check))
+    robots = [v for b in (_disguised_robot_bursts(db) if db is not None else []) for v in b["visitor_ids"]]
+    if robots:
+        cond = and_(cond, or_(WebEvent.visitor_id.is_(None), not_(WebEvent.visitor_id.in_(robots))))
+    return cond
 
 
 def _marketing_only(query):
@@ -1730,19 +1783,19 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
     cutoff = datetime.utcnow() - timedelta(days=days)
     base = db.query(WebEvent).filter(
         WebEvent.created_at >= cutoff,
-        _counted_pageview(),
+        _counted_pageview(db),
     )
     marketing_base = _marketing_only(base)
 
     pageviews = base.count()
     unique_visitors = (
         db.query(func.count(func.distinct(WebEvent.visitor_id)))
-        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview(db))
         .scalar()
     ) or 0
     sessions = (
         db.query(func.count(func.distinct(WebEvent.session_id)))
-        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview(db))
         .scalar()
     ) or 0
 
@@ -1800,7 +1853,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
             func.count(WebEvent.id).label("views"),
             func.count(func.distinct(WebEvent.visitor_id)).label("visitors"),
         )
-        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview(db))
         .group_by(func.date(WebEvent.created_at))
         .order_by(func.date(WebEvent.created_at))
         .all()
@@ -1815,7 +1868,7 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
         db.query(WebEvent.utm_source, WebEvent.referrer)
         .filter(
             WebEvent.created_at >= cutoff,
-            _counted_pageview(),
+            _counted_pageview(db),
             (WebEvent.utm_source.isnot(None)) | (WebEvent.referrer.isnot(None)),
         )
         .all()
@@ -1907,6 +1960,8 @@ async def get_analytics(days: int = 30, db: Session = Depends(get_db)):
             "excluded_route_groups": ["account", "auth", "monitoring", "api", "beta", "fin-model", "MRS workbench"],
         },
         "ai_referral_pageviews": ai_pageviews,
+        # [26.12 · владелец «роботов надо учитывать отдельно»] не в totals/timeseries выше — отдельным числом
+        "disguised_robots": _robot_summary(db, cutoff),
         "devices": _top(WebEvent.device_type, 5, query=base),
         "browsers": _top(WebEvent.browser, 6, query=base),
         "countries": _top(WebEvent.country, 10, query=base),
@@ -1930,7 +1985,7 @@ async def get_analytics_pages(days: int = 30, scope: str = "marketing", section:
         raise HTTPException(status_code=400, detail="scope: marketing | all")
     section = section.strip("/").lower()
     cutoff = datetime.utcnow() - timedelta(days=days)
-    base = db.query(WebEvent).filter(WebEvent.created_at >= cutoff, _counted_pageview())
+    base = db.query(WebEvent).filter(WebEvent.created_at >= cutoff, _counted_pageview(db))
     if scope == "marketing":
         base = _marketing_only(base)
     rows = base.with_entities(WebEvent.path, WebEvent.visitor_id, WebEvent.created_at).filter(WebEvent.path.isnot(None)).all()
@@ -2349,7 +2404,7 @@ async def get_ai_referrals(days: int = 30, db: Session = Depends(get_db)):
     )
     rows = (
         db.query(*cols)
-        .filter(WebEvent.created_at >= cutoff, _counted_pageview())
+        .filter(WebEvent.created_at >= cutoff, _counted_pageview(db))
         .order_by(WebEvent.created_at.asc())
         .limit(50000)
         .all()
