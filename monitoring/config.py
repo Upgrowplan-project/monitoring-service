@@ -71,6 +71,9 @@ class MonitoringConfig(BaseSettings):
     
     TELEGRAM_BOT_TOKEN: Optional[str] = None
     TELEGRAM_CHAT_ID: Optional[str] = None
+    # [27.12.2026 владелец «почту тревог выключи»] тревоги — только Telegram. Почта тревог не работала: SMTP_HOST
+    # smtp.brevo.com не существует (сервер не находит адрес), на smtp-relay.brevo.com вход 535. Включить снова — true.
+    ALERT_EMAIL_ENABLED: bool = False
     
     # Frontend URL (для CORS)
     FRONTEND_URL: str = "http://localhost:3000"

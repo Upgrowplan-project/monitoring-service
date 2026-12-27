@@ -25,15 +25,19 @@ class AlertManager:
         """
         # [20.11] было: «Alert sent successfully» при отказе SMTP (535) — журнал зелёный при недоставке. Теперь — по каналам.
         # Telegram — critical и warning: «пора пополнить поставщика» (low → warning) должно дойти, не только «упал».
+        # [27.12 владелец «почту тревог выключи»] почта — только при ALERT_EMAIL_ENABLED; info (восстановление) — в журнал.
         delivered = {}
         try:
-            delivered["email"] = await self._send_email(alert)
+            if getattr(self.config, "ALERT_EMAIL_ENABLED", False):
+                delivered["email"] = await self._send_email(alert)
             if alert.severity in ("critical", "warning") and self.config.TELEGRAM_BOT_TOKEN:
                 delivered["telegram"] = await self._send_telegram(alert)
         except Exception as e:
             logger.error(f"Error sending alert: {e}")
         if any(delivered.values()):
             logger.info(f"Alert delivered {delivered}: {alert.service_name} - {alert.message}")
+        elif not delivered and alert.severity not in ("critical", "warning"):
+            logger.info(f"Alert recorded (no channel for {alert.severity}): {alert.service_name} - {alert.message}")
         else:
             logger.error(f"Alert NOT delivered {delivered}: {alert.service_name} - {alert.message}")
         return delivered

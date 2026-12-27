@@ -12,6 +12,7 @@ from monitoring.models import SystemAlert
 class Cfg:
     SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ADMIN_EMAIL = "smtp.x", 587, "u", "p", "a@x"
     TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID = None, None
+    ALERT_EMAIL_ENABLED = True          # почта включена явно — проверяем её поведение
 
 
 def _alert(sev):
@@ -49,3 +50,27 @@ def test_warning_goes_to_telegram(monkeypatch):
     assert asyncio.run(am.send_alert(_alert("warning"))) == {"email": False, "telegram": True}
     asyncio.run(am.send_alert(_alert("info")))
     assert calls == ["warning"]                     # info — без Telegram
+
+
+def test_alert_email_off_by_default(monkeypatch, caplog):
+    """[27.12 владелец «почту тревог выключи»] по умолчанию почта тревог не отправляется; Telegram — как прежде;
+    тревога info без канала не пишется как «NOT delivered»."""
+    from monitoring.config import MonitoringConfig
+    assert MonitoringConfig.model_fields["ALERT_EMAIL_ENABLED"].default is False
+    am = AlertManager()
+    am.config = type("C", (Cfg,), {"ALERT_EMAIL_ENABLED": False, "TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"})
+    mails = []
+
+    async def email(alert):
+        mails.append(alert)
+        return True
+
+    async def tg(alert):
+        return True
+    monkeypatch.setattr(am, "_send_email", email)
+    monkeypatch.setattr(am, "_send_telegram", tg)
+    assert asyncio.run(am.send_alert(_alert("critical"))) == {"telegram": True}
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(am.send_alert(_alert("info"))) == {}
+    assert mails == []
+    assert "NOT delivered" not in caplog.text and "no channel for info" in caplog.text

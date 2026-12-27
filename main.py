@@ -31,6 +31,7 @@ from monitoring.ratings_api import router as ratings_router
 from monitoring import auth as mon_auth
 from monitoring.contact_guard import ContactIn, contact_limiter, client_ip
 from monitoring.brevo_mailer import send_brevo_email
+from monitoring.lead_notify import notify_lead
 from monitoring.contact_email import build_contact_auto_reply, resolve_contact_locale
 from fastapi.responses import JSONResponse
 
@@ -880,6 +881,9 @@ async def post_contact(payload: ContactIn, request: Request, db: Session = Depen
         )
         db.add(email_row)
         db.commit()
+
+        # [27.12 владелец «заявки в Telegram делай»] после записи в базу: сбой Telegram заявку не теряет
+        notify_lead(cfg, name, email_addr, message_text, locale, sent)
 
         return {'message': 'sent'}
 
