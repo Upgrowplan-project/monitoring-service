@@ -111,8 +111,15 @@ def ask(engine: str, query: str, cfg=None, post: Optional[Post] = None) -> Dict[
     if engine == "chatgpt_search":
         url = "https://api.openai.com/v1/responses"
         headers = {"Authorization": f"Bearer {key}"}
-        body = {"model": os.getenv("GEO_OPENAI_MODEL") or "gpt-4.1-mini", "tools": [{"type": "web_search"}],
-                "input": query, "max_output_tokens": 1200}
+        # [28.12 · владелец «да, делай перевод DRA и мониторинга»] gpt-4.1-mini отключается 14.01.2027 (developers.openai.com/
+        # api/docs/deprecations) → gpt-6-luna. Ряд chatgpt_search с 28.12 — на другой модели (сравнивать до/после с оговоркой).
+        # Замер 24.12 (MRS, websearch_model_probe_*_mtc3): luna без предела делает 7–19 поисков на вопрос → max_tool_calls 3;
+        # размышление по умолчанию medium → «none» (у моделей без «none» — low). GEO_OPENAI_MODEL=gpt-4.1-mini — прежнее тело.
+        model = os.getenv("GEO_OPENAI_MODEL") or "gpt-6-luna"
+        body = {"model": model, "tools": [{"type": "web_search"}], "input": query, "max_output_tokens": 1200}
+        if model.startswith("gpt-6"):
+            body["max_tool_calls"] = int(os.getenv("GEO_OPENAI_MAX_TOOL_CALLS", "3") or 3)
+            body["reasoning"] = {"effort": "low" if model.startswith(("gpt-6.2-sol", "gpt-6-astra")) else "none"}
         parse = parse_openai
     elif engine == "gemini_search":
         model = os.getenv("GEO_GEMINI_SEARCH_MODEL") or os.getenv("GEO_GEMINI_MODEL") or "gemini-3.5-flash-lite"

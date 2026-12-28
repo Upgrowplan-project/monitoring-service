@@ -67,6 +67,28 @@ def test_ask_maps_errors():
         assert ei.value.kind == kind
 
 
+def test_chatgpt_model_luna_by_default_and_rollback(monkeypatch):
+    """[28.12] gpt-4.1-mini отключается 14.01.2027 → gpt-6-luna с пределом 3 поисков и размышлением «none»;
+    GEO_OPENAI_MODEL=gpt-4.1-mini — прежнее тело байт в байт."""
+    cfg = type("C", (), {"OPENAI_API_KEY": "o"})
+    seen = {}
+
+    def ok(url, headers, body, timeout):
+        seen["body"] = body
+        return 200, OPENAI_LIVE
+    monkeypatch.delenv("GEO_OPENAI_MODEL", raising=False)
+    monkeypatch.delenv("GEO_OPENAI_MAX_TOOL_CALLS", raising=False)
+    GE.ask("chatgpt_search", "q", cfg, post=ok)
+    assert seen["body"] == {"model": "gpt-6-luna", "tools": [{"type": "web_search"}], "input": "q", "max_output_tokens": 1200,
+                            "max_tool_calls": 3, "reasoning": {"effort": "none"}}
+    monkeypatch.setenv("GEO_OPENAI_MODEL", "gpt-4.1-mini")
+    GE.ask("chatgpt_search", "q", cfg, post=ok)
+    assert seen["body"] == {"model": "gpt-4.1-mini", "tools": [{"type": "web_search"}], "input": "q", "max_output_tokens": 1200}
+    monkeypatch.setenv("GEO_OPENAI_MODEL", "gpt-6.2-sol")
+    GE.ask("chatgpt_search", "q", cfg, post=ok)
+    assert seen["body"]["reasoning"] == {"effort": "low"} and seen["body"]["max_tool_calls"] == 3
+
+
 def test_scan_adds_search_series_and_quota_stops_only_that_series(monkeypatch):
     from contextlib import contextmanager
     saved = []
